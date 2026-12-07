@@ -1,8 +1,9 @@
 {
   "actorSpecification": 1,
   "name": "adrock-extrator-emails",
-  "title": "Ad Rock Email Extractor – Website Email Scraper",
+  "title": "Ad Rock Email Extractor – Website & Internal Page Email Scraper",
   "version": "1.0.0",
+  "input": "./input_schema.json",
   "storages": {
     "dataset": "./dataset_schema.json"
   },

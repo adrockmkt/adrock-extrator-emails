@@ -3,24 +3,52 @@
   "fields": {
     "type": "object",
     "properties": {
-      "email": { "type": "string", "title": "Email address" },
-      "url": { "type": "string", "title": "Source URL" },
-      "group": { "type": "string", "title": "Group" }
+      "email": {
+        "type": "string",
+        "title": "Email address",
+        "description": "Unique public email address (lowercase)."
+      },
+      "url": {
+        "type": "string",
+        "title": "Source URL",
+        "description": "First page where the email was found."
+      },
+      "group": {
+        "type": "string",
+        "title": "Group",
+        "description": "Batch of 50 results, e.g. 1-50, 51-100."
+      }
     },
-    "required": ["email", "url"]
+    "required": [
+      "email",
+      "url"
+    ]
   },
   "views": {
     "overview": {
       "title": "Overview",
       "transformation": {
-        "fields": ["email", "url", "group"]
+        "fields": [
+          "email",
+          "url",
+          "group"
+        ]
       },
       "display": {
         "component": "table",
         "properties": {
-          "email": { "label": "Email", "format": "text" },
-          "url": { "label": "URL", "format": "link" },
-          "group": { "label": "Grupo", "format": "text" }
+          "email": {
+            "label": "Email",
+            "format": "text"
+          },
+          "url": {
+            "label": "URL",
+            "format": "link"
+          },
+          "group": {
+            "label": "Grupo",
+            "format": "text"
+          }
         }
       }
     }
