@@ -1,127 +1,108 @@
-# 📨 Ad Rock Email Extractor via Apify
+# Website Email Scraper: extract emails from any website and its internal pages
 
-## 🧾 Description (EN)
+**Ad Rock Email Extractor** finds the public email addresses published on a website. Give it one or more URLs and it visits the homepage and the internal pages (contact, about, team, footer links), then returns a clean list of **unique emails** with the page where each one was found, ready to download as CSV, Excel or JSON.
 
-**Ad Rock Email Extractor** is a production-ready Apify Actor (Python) that crawls one or more websites and extracts **publicly available email addresses** from the homepage and internal pages.
+Use it to build lead lists, find the contact email of companies, NGOs, schools, associations or media outlets, enrich a spreadsheet of websites, or check which emails your own site exposes.
 
-It is designed for **outreach, lead generation, NGO/association research, and contact database building**.
+## Why use this email extractor
 
-## ✅ Key Features
+- **Unique results, fair price.** Each email is returned once per run, even if it appears in the footer of every page. You pay only for distinct emails.
+- **Finds hidden emails.** Reads `mailto:` links and decodes emails protected by Cloudflare's email obfuscation, not just the visible text.
+- **Clean data.** Drops false positives such as image file names (`logo@2x.png`), placeholder addresses (`example.com`) and tracking addresses (Sentry, Wix).
+- **Fast and controllable.** Fetches pages in parallel, with limits on pages per website, crawl depth and concurrency.
+- **Works on sites that block bots.** Uses Apify Proxy by default.
+- **Many websites in one run.** Paste a list of URLs, one per line.
 
-- Accepts **one or more URLs** as input
-- Crawls internal pages (same domain) to discover more emails
-- Extracts and validates email patterns
-- **Deduplicates** emails
-- Saves results to the run’s **Apify Dataset** (ready for **CSV export**)
-- Adds a **group** field (1–50, 51–100, …) to help organize large datasets and pricing by result
+## How to use it
 
-## ⚙️ How It Works
+1. Click **Try for free** (or **Start** in Apify Console).
+2. Paste the websites in **Website URLs**, one per line. `https://` is optional.
+3. Optionally adjust the limits (see below).
+4. Click **Start**. When the run finishes, open the **Output** tab and export the table as CSV, Excel or JSON, or download `emails.csv`.
 
-1. You provide one or more URLs in the Actor input.
-2. The Actor visits each website and crawls internal links.
-3. All discovered emails are pushed to the run Dataset as individual results (used for Apify pay-per-result pricing):
+## Input
+
+| Field | Default | What it does |
+|---|---|---|
+| **Website URLs** (`urls`) | `https://adrock.com.br` | Websites to crawl, one per line. |
+| **Max pages per website** (`maxPagesPerSite`) | 50 | Maximum pages fetched on each website, homepage included. |
+| **Max crawl depth** (`maxDepth`) | 1 | 0 = only the start URL; 1 = start URL plus the pages it links to; 2 = one level further. |
+| **Max concurrency** (`maxConcurrency`) | 10 | Pages of the same website fetched at the same time. Lower it if a site blocks you. |
+| **Proxy configuration** (`proxyConfiguration`) | Apify Proxy | Proxy used for all requests. |
+
+Input example (JSON):
 
 ```json
 {
-  "email": "contato@exemplo.org",
-  "url": "https://exemplo.org/contato",
+  "urls": ["https://example.org", "anothersite.com"],
+  "maxPagesPerSite": 30,
+  "maxDepth": 1
+}
+```
+
+Tip: most contact emails are on the homepage, the footer or a page one click away, so depth 1 with 20 to 50 pages per site is usually enough and keeps runs cheap.
+
+## Output
+
+One row per unique email:
+
+```json
+{
+  "email": "contact@example.org",
+  "url": "https://example.org/contact",
   "group": "1-50"
 }
 ```
 
-## 📁 Project Structure
+- `email`: the address, in lowercase.
+- `url`: the first page where it was found.
+- `group`: batch of 50 results (1-50, 51-100, ...), handy to split large lists.
+
+The same rows are saved as `emails.csv` in the run's key-value store.
+
+## Pricing
+
+Pay per result: **$3.00 per 1,000 unique emails**. You are charged only for the emails returned; pages without emails add no result charges.
+
+## Good to know
+
+- The Actor reads the HTML served by the website. Emails that appear only after JavaScript runs, inside images or behind a login are not found.
+- It extracts only emails that are publicly published. Make sure your use of the data complies with the privacy and anti-spam laws that apply to you (for example GDPR, LGPD or CAN-SPAM).
+- Websites that block crawlers may return fewer results; lowering **Max concurrency** usually helps.
+
+## FAQ
+
+**Does it find emails on every page of a big website?**
+It fetches up to **Max pages per website** pages, starting from the URL you give and following links on the same domain up to **Max crawl depth**. Raise both for a deeper crawl.
+
+**Will the same email be charged twice?**
+No. Each email is stored once per run, even when it appears on many pages or on several of the input websites.
+
+**Can I run it on a schedule or through the API?**
+Yes, like any Apify Actor: use Schedules, the API tab or integrations (Google Sheets, Zapier, Make, webhooks).
+
+## Development
 
 ```text
-extrator_de_emails/
-├── .actor/
-│   ├── actor.json              # Actor definition (name, version, storages)
-│   ├── dataset_schema.json     # Dataset schema used by Apify Store Output UI & pricing
-│   └── output_schema.json      # Output schema (dataset view + emails.csv record)
-├── extrator.py                 # Main extraction script (used on Apify)
-├── input_schema.json           # Apify input UI schema
-├── requirements.txt            # Python dependencies
-├── Dockerfile                  # Container for Apify builds
-├── README.md
+.actor/
+  actor.json            Actor definition (title, schemas)
+  input_schema.json     Input form
+  dataset_schema.json   Dataset fields and the Output table view
+  output_schema.json    Output tab: dataset view and emails.csv
+extrator.py             Crawler and email extraction
+requirements.txt        Python dependencies
+Dockerfile              Build image
 ```
 
-## 🚀 Running on Apify
+Run locally with the Apify CLI: `apify run --input '{"urls": ["https://example.org"]}'`.
 
-1. Open Apify Console and create an Actor from this repository.
-2. Provide your URLs in the input field.
-3. Click **Start**.
-4. Open **Dataset → default** to see results and export to **CSV/JSON**.
+## Contact
 
-### Dataset & Export
-
-The extracted emails are available in the Apify Dataset with a structured table view. You can easily export the data to CSV or JSON formats directly from the Apify Console.
-
-## 🧠 Notes & Limitations
-
-- Websites that block bots, rate-limit heavily, or require authentication may return fewer results.
-- The Actor extracts **only publicly available** emails found in HTML/text.
-- For large sites, consider limiting crawl depth/links (if you add those parameters in the future).
-- This Actor is automatically tested by Apify using the default input schema and must complete successfully within 5 minutes.
-
-## ✉️ Contact
-
-Developed by Rafael Marques Lins — Ad Rock Digital Mkt  
-📧 rafael@adrock.com.br  
-📲 WhatsApp: [Chat on WhatsApp](https://wa.me/5541991255859)  
-🌐 https://adrock.com.br
+Developed by Rafael Marques Lins, Ad Rock Digital Mkt.
+Email: rafael@adrock.com.br · WhatsApp: [chat](https://wa.me/5541991255859) · Website: https://adrock.com.br
 
 ---
 
-# 📨 Ad Rock Extrator de E-mails via Apify
+## Resumo em português
 
-## 🧾 Descrição (PT-BR)
-
-O **Ad Rock Email Extractor** é um Actor profissional do Apify (Python) que varre um ou mais sites e extrai **endereços de e-mail públicos**, tanto da página inicial quanto de links internos.
-
-É ideal para **prospecção, geração de leads, pesquisa de ONGs/associações e construção de base de contatos**.
-
-## ✅ Principais recursos
-
-- Aceita **uma ou mais URLs** como entrada
-- Percorre links internos (mesmo domínio) para encontrar mais e-mails
-- Extrai e valida padrões de e-mail
-- **Remove duplicados** automaticamente
-- Salva os resultados no **Dataset do Apify** (pronto para exportar em **CSV**)
-- Inclui o campo **group** (1–50, 51–100, …), usado para organização de grandes volumes e cobrança por resultado no Apify
-
-## ⚙️ Como funciona
-
-1. Você informa uma ou mais URLs no input do Actor.
-2. O Actor acessa os sites e percorre links internos.
-3. Os e-mails encontrados são enviados ao Dataset da execução no formato:
-
-```json
-{
-  "email": "contato@exemplo.org",
-  "url": "https://exemplo.org/contato",
-  "group": "1-50"
-}
-```
-
-## 🚀 Executando no Apify
-
-1. Acesse o Apify Console e crie um Actor a partir deste repositório.
-2. Informe as URLs no input.
-3. Clique em **Start**.
-4. Acesse **Dataset → default** para ver os resultados e exportar em **CSV/JSON**.
-
-### Dataset & Export
-
-Os e-mails extraídos ficam disponíveis no Dataset do Apify com uma visualização em tabela estruturada. Você pode exportar facilmente os dados em formatos CSV ou JSON diretamente pelo Console do Apify.
-
-## 🧠 Observações
-
-- Sites que bloqueiam bots, impõem rate limit, ou exigem login podem retornar menos resultados.
-- O Actor extrai apenas e-mails **publicamente disponíveis** no HTML/texto.
-- Este Actor passa por testes automáticos do Apify e deve executar com sucesso usando o input padrão em até 5 minutos.
-
-## ✉️ Contato
-
-Desenvolvido por Rafael Marques Lins — Ad Rock Digital Mkt  
-📧 rafael@adrock.com.br  
-📲 WhatsApp: [Clique aqui para conversar](https://wa.me/5541991255859)  
-🌐 https://adrock.com.br
+O **Ad Rock Email Extractor** encontra os e-mails públicos de um ou mais sites, na página inicial e nas páginas internas, e devolve uma lista de **e-mails únicos** com a página onde cada um apareceu, pronta para exportar em CSV, Excel ou JSON. Cada e-mail é cobrado uma vez só por execução. Informe os sites em **Website URLs** (um por linha) e ajuste, se quiser, o limite de páginas por site, a profundidade e a concorrência.
