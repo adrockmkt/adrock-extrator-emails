@@ -1,261 +1,422 @@
+"""Ad Rock Email Extractor - Apify Actor.
+
+Crawls one or more websites (homepage and internal pages, up to a configurable
+depth and page budget) and stores every unique public email address found,
+once per run, in the default dataset and in an emails.csv record.
+"""
+
 import asyncio
-import requests
-from requests.adapters import HTTPAdapter, Retry
-from bs4 import BeautifulSoup
+import csv
+import io
 import re
+from urllib.parse import unquote, urljoin, urlparse
+
+import httpx
 from apify import Actor
-from urllib.parse import urljoin, urlparse
+from bs4 import BeautifulSoup
 
-EMAIL_REGEX = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
+# ---------------------------------------------------------------------------
+# Defaults and limits
+# ---------------------------------------------------------------------------
 
-# Reusable HTTP session with retries (works both locally and on Apify)
-session = requests.Session()
-_retries = Retry(
-    total=3,
-    connect=3,
-    read=3,
-    status=3,
-    backoff_factor=0.5,
-    status_forcelist=(429, 500, 502, 503, 504),
-    allowed_methods=("HEAD", "GET", "OPTIONS"),
+DEFAULT_MAX_PAGES_PER_SITE = 50
+DEFAULT_MAX_DEPTH = 1
+DEFAULT_MAX_CONCURRENCY = 10
+REQUEST_TIMEOUT = 20.0
+MAX_RETRIES = 2
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+GROUP_SIZE = 50
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,pt-BR;q=0.8,es;q=0.7",
+}
+
+# Input keys accepted for the URL list (current schema uses "urls").
+URL_INPUT_KEYS = (
+    "urls",
+    "startUrls",
+    "start_urls",
+    "url",
+    "listaDeUrls",
+    "lista_de_urls",
 )
-_adapter = HTTPAdapter(max_retries=_retries)
-session.mount("http://", _adapter)
-session.mount("https://", _adapter)
 
-def extract_emails_from_url(url: str) -> set:
-    """Baixa uma URL e extrai e-mails do texto renderizado (sem JS)."""
-    emails = set()
+# Links to these file types are never fetched.
+SKIPPED_LINK_EXTENSIONS = (
+    ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".avif", ".ico", ".bmp",
+    ".pdf", ".zip", ".rar", ".7z", ".gz", ".tar",
+    ".mp3", ".mp4", ".webm", ".mov", ".avi", ".wav",
+    ".css", ".js", ".json", ".xml", ".txt", ".csv",
+    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".woff", ".woff2", ".ttf", ".eot",
+)
+
+# ---------------------------------------------------------------------------
+# Email extraction
+# ---------------------------------------------------------------------------
+
+EMAIL_REGEX = re.compile(
+    r"(?<![\w.+%-])"
+    r"[a-z0-9][a-z0-9._%+-]{0,63}"
+    r"@"
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"[a-z]{2,24}"
+    r"(?![\w-])",
+    re.IGNORECASE,
+)
+
+# "TLDs" that are really file extensions (e.g. logo@2x.png).
+FILE_EXTENSION_TLDS = {
+    "png", "jpg", "jpeg", "gif", "svg", "webp", "avif", "ico", "bmp", "tif", "tiff",
+    "css", "js", "json", "pdf", "mp4", "webm", "mov", "php", "html", "htm", "asp", "aspx",
+}
+
+# Placeholder and tracking domains that never belong to a real contact.
+BLOCKED_EMAIL_DOMAINS = {
+    "example.com", "example.org", "example.net", "domain.com", "yourdomain.com",
+    "seudominio.com", "seudominio.com.br", "email.com.br",
+}
+BLOCKED_EMAIL_DOMAIN_SUFFIXES = (".sentry.io", "sentry.io", "wixpress.com", ".wixpress.com")
+
+
+def normalize_email(raw: str) -> str | None:
+    """Lowercase and validate one email candidate. Returns None if invalid."""
+    email = unquote(raw).strip().strip(".,;:'\"()<>[]{}").lower()
+    if email.count("@") != 1:
+        return None
+    local, domain = email.split("@")
+    if not local or not domain or len(email) > 254:
+        return None
+    if local.startswith(".") or local.endswith(".") or ".." in local or ".." in domain:
+        return None
+    tld = domain.rsplit(".", 1)[-1]
+    if tld in FILE_EXTENSION_TLDS:
+        return None
+    if domain in BLOCKED_EMAIL_DOMAINS or domain.endswith(BLOCKED_EMAIL_DOMAIN_SUFFIXES):
+        return None
+    if not EMAIL_REGEX.fullmatch(email):
+        return None
+    return email
+
+
+def decode_cloudflare_email(encoded: str) -> str | None:
+    """Decode a Cloudflare 'email protection' hex string."""
     try:
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
-        }
-        response = session.get(url, headers=headers, timeout=15, allow_redirects=True)
-        status = getattr(response, "status_code", None)
-        if status != 200:
-            try:
-                Actor.log.warning(f"Erro ao acessar {url}: Status {status}")
-            except Exception:
-                print(f"Erro ao acessar {url}: Status {status}")
-            return emails
+        key = int(encoded[:2], 16)
+        return "".join(
+            chr(int(encoded[i:i + 2], 16) ^ key) for i in range(2, len(encoded), 2)
+        )
+    except (ValueError, IndexError):
+        return None
 
-        soup = BeautifulSoup(response.text, "html.parser")
 
-        # Remove scripts/styles para reduzir ruído
-        for tag in soup(["script", "style", "noscript"]):
-            tag.decompose()
+def extract_emails(soup: BeautifulSoup) -> list[str]:
+    """Return valid emails from page text, mailto links and Cloudflare-protected emails.
 
-        text = soup.get_text(" ", strip=True)
-        found_emails = EMAIL_REGEX.findall(text)
-        emails.update(found_emails)
+    The order is stable (order of appearance) so results are reproducible.
+    """
+    candidates: list[str] = []
 
-    except Exception as e:
-        try:
-            Actor.log.warning(f"Exceção ao processar {url}: {e}")
-        except Exception:
-            print(f"Exceção ao processar {url}: {e}")
+    # 1. mailto: links (the visible text may differ from the address).
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if href.lower().startswith("mailto:"):
+            addresses = href[7:].split("?", 1)[0]
+            candidates.extend(part for part in addresses.split(",") if part)
+        elif "/cdn-cgi/l/email-protection#" in href:
+            decoded = decode_cloudflare_email(href.rsplit("#", 1)[-1])
+            if decoded:
+                candidates.append(decoded)
 
+    # 2. Cloudflare obfuscated spans.
+    for tag in soup.find_all(attrs={"data-cfemail": True}):
+        decoded = decode_cloudflare_email(tag["data-cfemail"])
+        if decoded:
+            candidates.append(decoded)
+
+    # 3. Visible text, without scripts and styles.
+    for tag in soup(["script", "style", "noscript", "template"]):
+        tag.decompose()
+    candidates.extend(EMAIL_REGEX.findall(soup.get_text(" ", strip=True)))
+
+    seen: set[str] = set()
+    emails: list[str] = []
+    for raw in candidates:
+        email = normalize_email(raw)
+        if email and email not in seen:
+            seen.add(email)
+            emails.append(email)
     return emails
 
+
+# ---------------------------------------------------------------------------
+# URL helpers
+# ---------------------------------------------------------------------------
+
+
+def coerce_urls(value) -> list[str]:
+    """Accept a list of strings, a list of {url: ...} objects or a newline-separated string."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [line.strip() for line in value.splitlines() if line.strip()]
+    if isinstance(value, dict):
+        url = value.get("url")
+        return [url] if isinstance(url, str) else []
+    if isinstance(value, list):
+        urls = []
+        for item in value:
+            urls.extend(coerce_urls(item))
+        return urls
+    return []
+
+
+def host_key(url: str) -> str:
+    host = urlparse(url).netloc.lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def normalize_link(base: str, href: str | None) -> str | None:
+    """Absolute http(s) URL without fragment, or None for links that are not pages."""
+    if not href:
+        return None
+    href = href.strip()
+    if not href or href.startswith(("#", "mailto:", "tel:", "javascript:", "data:")):
+        return None
+    parsed = urlparse(urljoin(base, href))
+    if parsed.scheme not in ("http", "https"):
+        return None
+    if parsed.path.lower().endswith(SKIPPED_LINK_EXTENSIONS):
+        return None
+    return parsed._replace(fragment="", path=parsed.path or "/").geturl()
+
+
+def int_input(input_data: dict, key: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(input_data.get(key, default))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+# ---------------------------------------------------------------------------
+# Crawling
+# ---------------------------------------------------------------------------
+
+
+async def fetch_html(client: httpx.AsyncClient, url: str) -> tuple[str, str] | None:
+    """Fetch a page. Returns (final_url, html) for HTML responses, else None."""
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            response = await client.get(url)
+        except httpx.HTTPError as exc:
+            if attempt < MAX_RETRIES:
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+            Actor.log.warning(f"Request failed: {url} ({type(exc).__name__})")
+            return None
+
+        if response.status_code in RETRY_STATUSES and attempt < MAX_RETRIES:
+            await asyncio.sleep(1.5 * (attempt + 1))
+            continue
+        if response.status_code != 200:
+            Actor.log.warning(f"Skipped {url}: HTTP {response.status_code}")
+            return None
+        content_type = response.headers.get("content-type", "").lower()
+        if content_type and "html" not in content_type:
+            return None
+        return str(response.url), response.text
+    return None
+
+
+async def crawl_site(
+    start_url: str,
+    client: httpx.AsyncClient,
+    max_pages: int,
+    max_depth: int,
+    max_concurrency: int,
+    http_fallback: bool = False,
+) -> list[tuple[str, str]]:
+    """Crawl one site breadth-first. Returns (page_url, email) pairs in crawl order."""
+    site = host_key(start_url)
+    semaphore = asyncio.Semaphore(max_concurrency)
+    visited: set[str] = set()
+    frontier = [start_url]
+    found: list[tuple[str, str]] = []
+    pages_fetched = 0
+
+    async def process(url: str):
+        async with semaphore:
+            return await fetch_html(client, url)
+
+    for depth in range(max_depth + 1):
+        batch = []
+        for url in frontier:
+            if url not in visited and pages_fetched + len(batch) < max_pages:
+                visited.add(url)
+                batch.append(url)
+        if not batch:
+            break
+        pages_fetched += len(batch)
+
+        results = await asyncio.gather(*(process(url) for url in batch))
+
+        if depth == 0 and results[0] is None and http_fallback:
+            # The input had no scheme and HTTPS failed: try plain HTTP once.
+            http_url = "http://" + start_url[len("https://"):]
+            Actor.log.info(f"HTTPS failed, trying {http_url}")
+            visited.add(http_url)
+            results = [await process(http_url)]
+
+        next_frontier: list[str] = []
+        for result in results:
+            if result is None:
+                continue
+            final_url, html = result
+            if host_key(final_url) != site and depth == 0:
+                # Homepage redirected to another host (e.g. a new domain): follow it.
+                site = host_key(final_url)
+            soup = BeautifulSoup(html, "html.parser")
+
+            if depth < max_depth:
+                for a in soup.find_all("a", href=True):
+                    link = normalize_link(final_url, a.get("href"))
+                    if link and host_key(link) == site and link not in visited:
+                        next_frontier.append(link)
+
+            for email in extract_emails(soup):
+                found.append((final_url, email))
+
+        # Stable order, no duplicates.
+        frontier = sorted(dict.fromkeys(next_frontier))
+        Actor.log.info(
+            f"[{site}] depth {depth}: {len(batch)} page(s) requested, "
+            f"{len(frontier)} new link(s) queued"
+        )
+
+    Actor.log.info(f"[{site}] done: {pages_fetched} page(s) requested")
+    return found
+
+
+async def create_proxy_url(proxy_input: dict | None) -> str | None:
+    if not proxy_input:
+        return None
+    try:
+        proxy_configuration = await Actor.create_proxy_configuration(
+            actor_proxy_input=proxy_input
+        )
+    except Exception as exc:  # noqa: BLE001 - proxy is optional, keep running without it
+        Actor.log.warning(f"Proxy not available, continuing without proxy: {exc}")
+        return None
+    if proxy_configuration is None:
+        return None
+    return await proxy_configuration.new_url()
+
+
+def group_label(index: int) -> str:
+    start = (index // GROUP_SIZE) * GROUP_SIZE + 1
+    return f"{start}-{start + GROUP_SIZE - 1}"
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+
 async def main() -> None:
-    # Apify Python SDK uses async APIs; use the Actor context manager
     async with Actor:
         input_data = await Actor.get_input() or {}
 
-        # Debug: ajuda a entender como o Apify está entregando o INPUT
-        try:
-            Actor.log.info(f"INPUT keys recebidas: {list(input_data.keys())}")
-        except Exception:
-            pass
+        raw_urls: list[str] = []
+        for key in URL_INPUT_KEYS:
+            raw_urls = coerce_urls(input_data.get(key))
+            if raw_urls:
+                break
 
-        def _coerce_urls(value):
-            """Converte possíveis formatos de entrada em uma lista de strings URLs."""
-            if value is None:
-                return []
+        # (url, http_fallback): URLs typed without a scheme start on HTTPS
+        # and fall back to HTTP if the homepage does not answer.
+        start_urls: list[tuple[str, bool]] = []
+        for url in dict.fromkeys(u.strip() for u in raw_urls):
+            has_scheme = url.lower().startswith(("http://", "https://"))
+            if not has_scheme:
+                url = f"https://{url}"
+            if urlparse(url).netloc:
+                start_urls.append((url, not has_scheme))
+            else:
+                Actor.log.warning(f"Ignored invalid URL: {url}")
 
-            # Caso 1: lista de strings
-            if isinstance(value, list):
-                urls = []
-                for item in value:
-                    if isinstance(item, str):
-                        urls.append(item)
-                    # Caso 2: lista de objetos no formato startUrls do Apify
-                    elif isinstance(item, dict) and isinstance(item.get('url'), str):
-                        urls.append(item['url'])
-                return urls
-
-            # Caso 3: string (textarea no Apify): pode vir com 1 URL por linha
-            if isinstance(value, str):
-                lines = [ln.strip() for ln in value.splitlines()]
-                return [ln for ln in lines if ln]
-
-            # Caso 4: objeto com chave 'url'
-            if isinstance(value, dict) and isinstance(value.get('url'), str):
-                return [value['url']]
-
-            return []
-
-        # Aceita múltiplas chaves (para evitar mismatch entre schema e código)
-        candidate_keys = [
-            'urls',
-            'url',
-            'startUrls',
-            'start_urls',
-            'listaDeUrls',
-            'lista_de_urls',
-            'listaDeURLs',
-            'lista_de_URLs',
-        ]
-
-        base_urls = []
-        for k in candidate_keys:
-            if k in input_data:
-                base_urls = _coerce_urls(input_data.get(k))
-                if base_urls:
-                    break
-
-        if not base_urls:
-            Actor.log.error(
-                "Erro: campo obrigatório de URLs não informado. "
-                "Preencha a lista de URLs no input (ex.: {'urls': ['https://exemplo.com/']})."
+        if not start_urls:
+            await Actor.fail(
+                status_message='No valid URL in the input. Fill in "Website URLs".'
             )
-            await Actor.exit(exit_code=1)
             return
 
-        # Normaliza / deduplica URLs
-        base_urls = [u.strip() for u in base_urls if isinstance(u, str) and u.strip()]
-        base_urls = list(dict.fromkeys(base_urls))
+        max_pages = int_input(input_data, "maxPagesPerSite", DEFAULT_MAX_PAGES_PER_SITE, 1, 5000)
+        max_depth = int_input(input_data, "maxDepth", DEFAULT_MAX_DEPTH, 0, 5)
+        max_concurrency = int_input(input_data, "maxConcurrency", DEFAULT_MAX_CONCURRENCY, 1, 50)
+        proxy_url = await create_proxy_url(input_data.get("proxyConfiguration"))
 
-        if not base_urls:
-            Actor.log.error("Erro: lista de URLs está vazia após normalização.")
-            await Actor.exit(exit_code=1)
-            return
+        Actor.log.info(
+            f"{len(start_urls)} site(s), up to {max_pages} page(s) per site, "
+            f"depth {max_depth}, concurrency {max_concurrency}, "
+            f"proxy {'on' if proxy_url else 'off'}"
+        )
 
-        Actor.log.info(f"{len(base_urls)} URL(s) recebida(s) como entrada via Apify.")
+        seen_emails: set[str] = set()
+        all_rows: list[dict] = []
 
-        def _normalize_link(base: str, href: str) -> str | None:
-            if not href:
-                return None
-            href = href.strip()
-            if href.startswith("mailto:") or href.startswith("tel:"):
-                return None
-            if href.startswith("#"):
-                return None
-            abs_url = urljoin(base, href)
-            # Remove fragment
-            parsed = urlparse(abs_url)
-            if not parsed.scheme.startswith("http"):
-                return None
-            return parsed._replace(fragment="").geturl()
-
-        def _same_site(u1: str, u2: str) -> bool:
-            try:
-                h1 = urlparse(u1).netloc.lower()
-                h2 = urlparse(u2).netloc.lower()
-                # Trata www.
-                h1 = h1[4:] if h1.startswith("www.") else h1
-                h2 = h2[4:] if h2.startswith("www.") else h2
-                return h1 == h2
-            except Exception:
-                return False
-
-        emails_by_company = {}
-        total_emails = 0
-
-        for base_url in base_urls:
-            if not base_url.lower().startswith(("http://", "https://")):
-                Actor.log.warning(f"URL ignorada (sem http/https): {base_url}")
-                continue
-
-            # Sempre tenta extrair e-mails da URL base também
-            base_emails = extract_emails_from_url(base_url)
-            if base_emails:
-                emails_by_company[base_url] = set(base_emails)
-
-            try:
-                headers = {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
-                }
-                response = session.get(base_url, headers=headers, timeout=15, allow_redirects=True)
-            except Exception as e:
-                Actor.log.warning(f"Não foi possível acessar a página principal: {base_url} -> {e}")
-                continue
-
-            if response.status_code != 200:
-                Actor.log.warning(f"Falha ao acessar a página principal: {base_url} (Status {response.status_code})")
-                continue
-
-            soup = BeautifulSoup(response.text, "html.parser")
-
-            # Coleta links internos (mesmo domínio). Isso funciona tanto para links absolutos quanto relativos.
-            internal_links = set()
-            for a in soup.find_all("a", href=True):
-                normalized = _normalize_link(base_url, a.get("href"))
-                if not normalized:
+        async with httpx.AsyncClient(
+            headers=HEADERS,
+            follow_redirects=True,
+            timeout=REQUEST_TIMEOUT,
+            proxy=proxy_url,
+            limits=httpx.Limits(max_connections=max_concurrency * 2),
+        ) as client:
+            for site_number, (start_url, http_fallback) in enumerate(start_urls, start=1):
+                await Actor.set_status_message(
+                    f"Crawling site {site_number}/{len(start_urls)}: {start_url}"
+                )
+                try:
+                    pairs = await crawl_site(
+                        start_url, client, max_pages, max_depth, max_concurrency, http_fallback
+                    )
+                except Exception as exc:  # noqa: BLE001 - one bad site must not stop the run
+                    Actor.log.exception(f"Failed to crawl {start_url}: {exc}")
                     continue
-                if _same_site(base_url, normalized):
-                    # Evita assets comuns
-                    if any(normalized.lower().endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".pdf", ".zip")):
+
+                # Each email is stored (and charged) once per run.
+                site_rows = []
+                for page_url, email in pairs:
+                    if email in seen_emails:
                         continue
-                    internal_links.add(normalized)
+                    seen_emails.add(email)
+                    index = len(all_rows) + len(site_rows)
+                    site_rows.append({"email": email, "url": page_url, "group": group_label(index)})
 
-            # Se não achou nada interno, ao menos mantém a própria URL base
-            if not internal_links:
-                internal_links.add(base_url)
+                if site_rows:
+                    await Actor.push_data(site_rows)
+                    all_rows.extend(site_rows)
+                Actor.log.info(f"[{start_url}] {len(site_rows)} new unique email(s)")
 
-            Actor.log.info(f"[{base_url}] Encontrados {len(internal_links)} link(s) internos para varrer.")
-
-            for link in sorted(internal_links):
-                Actor.log.info(f"Processando: {link}")
-                emails = extract_emails_from_url(link)
-                if emails:
-                    if link not in emails_by_company:
-                        emails_by_company[link] = set()
-                    emails_by_company[link].update(emails)
-                await asyncio.sleep(0.5)
-
-        def get_group_by_index(index: int, step: int = 50) -> str:
-            start = (index // step) * step + 1
-            end = start + step - 1
-            return f"{start}-{end}"
-
-        results = []
-        index = 0
-
-        # Ordena para ter saída estável (ajuda testes / comparações)
-        for company_url in sorted(emails_by_company.keys()):
-            for email in sorted(emails_by_company[company_url]):
-                group = get_group_by_index(index)
-                results.append({
-                    "url": company_url,
-                    "email": email,
-                    "group": group,
-                })
-                total_emails += 1
-                index += 1
-
-        if not results:
-            Actor.log.info("Nenhum e-mail encontrado para as URLs informadas.")
+        if not all_rows:
+            Actor.log.info("No email address found on the input websites.")
+            await Actor.set_status_message("Finished: no email address found.")
             return
 
-        # Envia tudo para o dataset (push em lote para melhor performance)
-        await Actor.push_data(results)
+        buffer = io.StringIO()
+        writer = csv.DictWriter(buffer, fieldnames=["url", "email", "group"], extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(all_rows)
+        await Actor.set_value("emails.csv", buffer.getvalue(), content_type="text/csv")
 
-        # Exporta CSV para facilitar download (Key-Value Store)
-        try:
-            import pandas as pd
-            df = pd.DataFrame(results)
-            csv_text = df.to_csv(index=False)
-            await Actor.set_value("emails.csv", csv_text, content_type="text/csv")
-            Actor.log.info("CSV gerado e salvo como Key-Value Store item: emails.csv")
-        except Exception as e:
-            Actor.log.warning(f"Não foi possível gerar CSV: {e}")
+        Actor.log.info(f"Saved {len(all_rows)} unique email(s) to the dataset and emails.csv")
+        await Actor.set_status_message(f"Finished: {len(all_rows)} unique email(s) found.")
 
-        Actor.log.info(f"Emails extraídos foram enviados para o dataset do Apify. Total: {total_emails}")
 
 if __name__ == "__main__":
     asyncio.run(main())

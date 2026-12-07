@@ -1,0 +1,49 @@
+{
+  "title": "Ad Rock Email Extractor input",
+  "description": "Enter the websites to crawl. The Actor visits each homepage and its internal pages and returns every unique public email address once.",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "urls": {
+      "title": "Website URLs",
+      "type": "array",
+      "editor": "stringList",
+      "description": "One website per line, e.g. https://example.org. The Actor starts at each URL and follows links on the same domain.",
+      "prefill": ["https://adrock.com.br"],
+      "default": ["https://adrock.com.br"]
+    },
+    "maxPagesPerSite": {
+      "title": "Max pages per website",
+      "type": "integer",
+      "description": "Maximum number of pages fetched on each website, homepage included. Lower it to make runs faster and cheaper.",
+      "default": 50,
+      "minimum": 1,
+      "maximum": 5000
+    },
+    "maxDepth": {
+      "title": "Max crawl depth",
+      "type": "integer",
+      "description": "How many clicks away from the start URL to go. 0 = only the start URL, 1 = start URL and the pages it links to, 2 = one level further.",
+      "default": 1,
+      "minimum": 0,
+      "maximum": 5
+    },
+    "maxConcurrency": {
+      "title": "Max concurrency",
+      "type": "integer",
+      "description": "How many pages of the same website are fetched at the same time. Lower it if a website starts blocking requests.",
+      "default": 10,
+      "minimum": 1,
+      "maximum": 50
+    },
+    "proxyConfiguration": {
+      "title": "Proxy configuration",
+      "type": "object",
+      "editor": "proxy",
+      "description": "Proxy servers help when websites block or rate-limit requests.",
+      "prefill": { "useApifyProxy": true },
+      "default": { "useApifyProxy": true }
+    }
+  },
+  "required": ["urls"]
+}
