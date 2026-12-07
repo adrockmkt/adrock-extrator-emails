@@ -35,12 +35,12 @@ It is designed for **outreach, lead generation, NGO/association research, and co
 extrator_de_emails/
 ├── .actor/
 │   ├── actor.json              # Actor definition (name, version, storages)
-│   └── dataset_schema.json     # Dataset schema used by Apify Store Output UI & pricing
+│   ├── dataset_schema.json     # Dataset schema used by Apify Store Output UI & pricing
+│   └── output_schema.json      # Output schema (dataset view + emails.csv record)
 ├── extrator.py                 # Main extraction script (used on Apify)
 ├── input_schema.json           # Apify input UI schema
 ├── requirements.txt            # Python dependencies
 ├── Dockerfile                  # Container for Apify builds
-├── apify.json                  # Actor metadata (runtime, env)
 ├── README.md
 ```
 
