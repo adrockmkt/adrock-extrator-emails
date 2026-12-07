@@ -1,0 +1,20 @@
+{
+  "actorOutputSchemaVersion": 1,
+  "title": "Ad Rock Email Extractor output",
+  "description": "Public email addresses found on the input websites and their internal pages, one row per email and source page, plus a CSV export of the same rows.",
+  "type": "object",
+  "properties": {
+    "emails": {
+      "type": "string",
+      "title": "Extracted emails",
+      "description": "Dataset items with the fields email (address found), url (internal page where it was found) and group (batch of 50 results, e.g. 1-50).",
+      "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
+    },
+    "emailsCsv": {
+      "type": "string",
+      "title": "Emails CSV",
+      "description": "CSV file with the same rows (url, email, group), saved in the default key-value store as emails.csv. Only created when at least one email is found.",
+      "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/emails.csv"
+    }
+  }
+}
